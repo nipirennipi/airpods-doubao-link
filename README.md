@@ -5,11 +5,13 @@ Windows 小工具：按住一个快捷键时，先显示 AirPods Pro 的麦克�
 ## 使用
 
 1. 先将 AirPods Pro 连接到 Windows。
-2. 双击 `启动_AirPods按键麦克风.cmd`。
+2. 双击 `AirPodsMicLink.exe`。
 3. 默认快捷键是 `RAlt`，默认已开启“豆包一键联动”。
 4. 按住右 Alt 开始豆包语音输入，松开结束。
 
 程序不需要管理员权限，也不会删除蓝牙配对记录或禁用蓝牙适配器。
+
+点击窗口右上角关闭按钮时，程序会隐藏到 Windows 右下角通知区域。右键托盘图标可以选择“显示窗口”或“退出程序”；只有选择“退出程序”才会真正结束后台快捷键监听。
 
 ## 设置快捷键
 
@@ -24,4 +26,7 @@ AirPods 使用麦克风时会切换到蓝牙免提通道，播放音质变低是
 ## 文件
 
 - `airpods_push_to_talk.py`：主程序
-- `启动_AirPods按键麦克风.cmd`：启动脚本
+- `AirPodsMicLink.exe`：带头像图标的唯一启动程序
+- `AirPodsMicLinkLauncher.py`：启动程序源代码
+- `tray_helper.ps1`：托盘图标辅助进程
+- `resources/`：窗口、任务栏和托盘共用的头像图标资源

@@ -11,6 +11,7 @@ import ctypes
 from ctypes import wintypes
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -336,11 +337,99 @@ class KeyboardHook:
         self._release_doubao_forward()
 
 
+class TrayController:
+    """Run the notification icon in a small WinForms helper process.
+
+    Keeping the Windows tray callback outside Python avoids a Python 3.13/Tk
+    native-callback crash.  The helper sends only ``show`` or ``exit`` over a
+    localhost socket, which the Tk thread consumes through ``ui_queue``.
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self.server = None
+        self.listener = None
+        self.stop_event = threading.Event()
+        self.process = None
+
+    def start(self):
+        if self.process and self.process.poll() is None:
+            return
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tray_helper.ps1")
+        resources = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
+        icon_path = os.path.join(resources, "airpods_mic_link.ico")
+        if not os.path.isfile(script):
+            raise RuntimeError("找不到托盘组件：" + script)
+        if not os.path.isfile(icon_path):
+            raise RuntimeError("找不到托盘图标：" + icon_path)
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(4)
+        self.server.settimeout(0.5)
+        port = self.server.getsockname()[1]
+        self.stop_event.clear()
+        self.listener = threading.Thread(target=self._listen, daemon=True)
+        self.listener.start()
+        self.process = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-File", script,
+             "-Port", str(port), "-ParentPid", str(os.getpid()),
+             "-IconPath", icon_path],
+            creationflags=CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _listen(self):
+        while not self.stop_event.is_set():
+            try:
+                connection, _ = self.server.accept()
+            except (socket.timeout, OSError):
+                continue
+            try:
+                command = connection.recv(64).decode("ascii", errors="ignore").strip()
+                if command in ("show", "exit"):
+                    self.app.ui_queue.put(("tray", command))
+            finally:
+                connection.close()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.server is not None:
+            try:
+                self.server.close()
+            except OSError:
+                pass
+            self.server = None
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+            self.process = None
+
+
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("AirPods 按键麦克风")
+        self.root.title("AirPods Mic Link")
         self.root.resizable(False, False)
+        resources = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
+        icon_path = os.path.join(resources, "airpods_mic_link.ico")
+        icon_png = os.path.join(resources, "airpods_mic_link_icon.png")
+        self.window_icon = None
+        try:
+            if os.path.isfile(icon_path):
+                self.root.iconbitmap(icon_path)
+            if os.path.isfile(icon_png):
+                self.window_icon = tk.PhotoImage(file=icon_png)
+                self.root.iconphoto(True, self.window_icon)
+        except tk.TclError:
+            # The program remains usable if Windows/Tk cannot load an icon.
+            self.window_icon = None
         self.ui_queue = queue.Queue()
         self.capture_mode = False
         self.exclusive_hotkey = True
@@ -350,6 +439,8 @@ class App:
         self.desired_state = False
         self.state_lock = threading.Lock()
         self.worker = None
+        self.tray = None
+        self.exiting = False
         self.shortcut_var = tk.StringVar(value="RAlt")
         self.shortcut_text = "RAlt"
         self.shortcut_var.trace_add("write", self._shortcut_changed)
@@ -386,9 +477,9 @@ class App:
         ttk.Button(frame, text="开启麦克风", command=lambda: self.request_device(True)).grid(row=7, column=0, pady=8, sticky="w")
         ttk.Button(frame, text="关闭麦克风", command=lambda: self.request_device(False)).grid(row=7, column=1, pady=8, sticky="w")
         ttk.Label(frame, textvariable=self.status_var, foreground="#245b2a").grid(row=8, column=0, columnspan=3, sticky="w")
-        ttk.Label(frame, text="关闭窗口时会自动关闭麦克风；本程序使用声音控制面板同样的显示/隐藏方式。", foreground="#666666").grid(row=9, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(frame, text="关闭窗口会隐藏到右下角托盘；从托盘菜单可显示窗口或退出程序。", foreground="#666666").grid(row=9, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.refresh_device()
         self.keyboard = KeyboardHook(self)
         self.keyboard.start()
@@ -472,11 +563,44 @@ class App:
                 elif item[0] == "captured":
                     self.shortcut_var.set(item[1])
                     self.status_var.set("快捷键已设置为 " + item[1])
+                elif item[0] == "tray":
+                    if item[1] == "show":
+                        self.show_window()
+                    elif item[1] == "exit":
+                        self.exit_program()
         except queue.Empty:
             pass
         self.root.after(100, self.process_ui_queue)
 
-    def close(self):
+    def hide_to_tray(self):
+        if self.exiting:
+            return
+        if self.tray is None:
+            self.tray = TrayController(self)
+        try:
+            self.tray.start()
+        except Exception as exc:
+            self.tray = None
+            self.status_var.set("托盘图标创建失败：" + str(exc))
+            return
+        self.root.withdraw()
+
+    def show_window(self):
+        if self.exiting:
+            return
+        try:
+            self.root.state("normal")
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            # A queued tray click can arrive while the application is closing.
+            pass
+
+    def exit_program(self):
+        if self.exiting:
+            return
+        self.exiting = True
         self.keyboard.cancel_doubao_forward()
         try:
             if self.device_id:
@@ -484,7 +608,14 @@ class App:
         except Exception:
             pass
         self.keyboard.stop()
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
         self.root.destroy()
+
+    # Kept for compatibility with callers that used the previous close method.
+    def close(self):
+        self.exit_program()
 
 
 def main():
